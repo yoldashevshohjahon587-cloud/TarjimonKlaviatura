@@ -1,0 +1,1091 @@
+name: APK yigish
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Loyiha fayllarini yaratish
+        run: |
+          mkdir -p "app"
+          cat > 'app/build.gradle.kts' <<'EOF_TK'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "uz.tarjimon.klaviatura"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "uz.tarjimon.klaviatura"
+                  minSdk = 24
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+          }
+          EOF_TK
+          mkdir -p "app/src/main"
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF_TK'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".TranslatorIME"
+                      android:exported="true"
+                      android:label="@string/ime_name"
+                      android:permission="android.permission.BIND_INPUT_METHOD">
+                      <intent-filter>
+                          <action android:name="android.view.InputMethod" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.view.im"
+                          android:resource="@xml/method" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_TK
+          mkdir -p "app/src/main/java/uz/tarjimon/klaviatura"
+          cat > 'app/src/main/java/uz/tarjimon/klaviatura/AiTranslator.kt' <<'EOF_TK'
+          package uz.tarjimon.klaviatura
+
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+
+          data class Variant(val label: String, val text: String)
+
+          class ApiException(val code: Int, message: String) : RuntimeException(message)
+
+          /**
+           * Tarjimon. Asosiy yo'l — bepul Gemini (3 ta variant: tabiiy, rasmiy, samimiy).
+           * Bepul limit tugasa yoki kalit bo'lmasa — kalitsiz Google Translate zaxirasi (1 ta variant).
+           * Ixtiyoriy: pullik Claude.
+           */
+          class AiTranslator(private val prefs: Prefs) {
+
+              private val cache = object : LinkedHashMap<String, List<Variant>>(64, 0.75f, true) {
+                  override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Variant>>?): Boolean = size > 100
+              }
+
+              suspend fun translate(text: String, target: String, context: String): List<Variant> {
+                  val key = "${prefs.model}|$target|$context|$text"
+                  synchronized(cache) { cache[key] }?.let { return it }
+
+                  val result = withContext(Dispatchers.IO) {
+                      val hasKey = if (prefs.isClaude) prefs.claudeKey.isNotBlank() else prefs.geminiKey.isNotBlank()
+                      if (!hasKey) return@withContext fallback(text, target, "kalit yo'q")
+                      try {
+                          val prompt = systemPrompt(target, context)
+                          val answer = if (prefs.isClaude) claude(prompt, text) else gemini(prompt, text)
+                          parseVariants(answer)
+                      } catch (e: ApiException) {
+                          // Limit tugadi / server band — zaxira tarjimaga o'tamiz
+                          // Kalit xato bo'lsa ham tarjima chiqsin, xato sababi yorliqda ko'rinadi
+                          fallback(text, target, if (e.code == 429 || e.code >= 500) "limit" else (e.message ?: "xato"))
+                      }
+                  }
+                  synchronized(cache) { cache[key] = result }
+                  return result
+              }
+
+              // ---------------------------------------------------------------- Prompt
+
+              private fun systemPrompt(target: String, context: String) = """
+                  You are a translation engine inside a mobile keyboard. Languages: Uzbek (Latin or Cyrillic), Russian, English.
+                  Detect the source language automatically and translate the user's text into ${langName(target)}.
+                  Return exactly 3 variants that fit different situations:
+                    1. "Tabiiy" – natural, how a native speaker would say it in everyday chat
+                    2. "Rasmiy" – polite / formal (work, officials, elders)
+                    3. "Samimiy" – casual / friendly (friends, family)
+                  Rules:
+                  - Keep meaning, emojis, names, numbers and links unchanged.
+                  - Do not add explanations or quotes.
+                  - If the text is already in ${langName(target)}, return corrected and improved versions of it instead.
+                  - Uzbek output must use Latin script with oʻ and gʻ (U+02BB).
+                  - If the text is an unfinished fragment, translate what is there; do not invent the rest.
+                  ${if (context.isNotBlank()) "- The text before the cursor in the chat field is: \"$context\". Use it only to understand the situation." else ""}
+                  Reply with JSON only: {"variants":[{"label":"Tabiiy","text":"..."},{"label":"Rasmiy","text":"..."},{"label":"Samimiy","text":"..."}]}
+              """.trimIndent()
+
+              // ---------------------------------------------------------------- Gemini (bepul)
+
+              private fun gemini(system: String, text: String): String {
+                  val body = JSONObject()
+                      .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
+                      .put("contents", JSONArray().put(
+                          JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", text)))
+                      ))
+                      .put("generationConfig", JSONObject()
+                          .put("temperature", 0.3)
+                          .put("maxOutputTokens", 1024)
+                          .put("responseMimeType", "application/json"))
+
+                  val raw = post(
+                      "https://generativelanguage.googleapis.com/v1beta/models/${prefs.model}:generateContent",
+                      body.toString(),
+                      mapOf("x-goog-api-key" to prefs.geminiKey)
+                  )
+                  val parts = JSONObject(raw).getJSONArray("candidates").getJSONObject(0)
+                      .getJSONObject("content").getJSONArray("parts")
+                  val sb = StringBuilder()
+                  for (i in 0 until parts.length()) {
+                      val p = parts.getJSONObject(i)
+                      if (!p.optBoolean("thought", false)) sb.append(p.optString("text"))
+                  }
+                  return sb.toString()
+              }
+
+              // ---------------------------------------------------------------- Claude (pullik)
+
+              private fun claude(system: String, text: String): String {
+                  val body = JSONObject()
+                      .put("model", prefs.model)
+                      .put("max_tokens", 500)
+                      .put("temperature", 0.3)
+                      .put("system", system)
+                      .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", text)))
+                  val raw = post(
+                      "https://api.anthropic.com/v1/messages",
+                      body.toString(),
+                      mapOf("x-api-key" to prefs.claudeKey, "anthropic-version" to "2023-06-01")
+                  )
+                  val content = JSONObject(raw).getJSONArray("content")
+                  val sb = StringBuilder()
+                  for (i in 0 until content.length()) {
+                      val block = content.getJSONObject(i)
+                      if (block.optString("type") == "text") sb.append(block.optString("text"))
+                  }
+                  return sb.toString()
+              }
+
+              // ---------------------------------------------------------------- Kalitsiz zaxira
+
+              /** Google Translate'ning ochiq (norasmiy) manzili. Kalit kerak emas, lekin faqat 1 variant. */
+              private fun fallback(text: String, target: String, reason: String): List<Variant> {
+                  val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=$target&dt=t&q=" +
+                      URLEncoder.encode(text, "UTF-8")
+                  val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                      connectTimeout = 8_000; readTimeout = 10_000
+                  }
+                  try {
+                      if (conn.responseCode !in 200..299) throw ApiException(conn.responseCode, "Tarjima ishlamadi (${conn.responseCode})")
+                      val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                      val chunks = JSONArray(raw).getJSONArray(0)
+                      val sb = StringBuilder()
+                      for (i in 0 until chunks.length()) sb.append(chunks.getJSONArray(i).optString(0))
+                      val label = when (reason) {
+                          "limit" -> "Oddiy · AI limiti tugadi"
+                          "kalit yo'q" -> "Oddiy · AI uchun kalit kiriting"
+                          else -> "Oddiy · AI: " + reason.take(40)
+                      }
+                      return listOf(Variant(label, sb.toString().trim()))
+                  } finally {
+                      conn.disconnect()
+                  }
+              }
+
+              // ---------------------------------------------------------------- Yordamchilar
+
+              private fun post(url: String, body: String, headers: Map<String, String>): String {
+                  val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                      requestMethod = "POST"
+                      connectTimeout = 10_000
+                      readTimeout = 20_000
+                      doOutput = true
+                      setRequestProperty("content-type", "application/json")
+                      headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                  }
+                  try {
+                      conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                      val code = conn.responseCode
+                      val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                      val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                      if (code !in 200..299) throw ApiException(code, errorMessage(code, raw))
+                      return raw
+                  } finally {
+                      conn.disconnect()
+                  }
+              }
+
+              private fun parseVariants(answer: String): List<Variant> {
+                  val start = answer.indexOf('{')
+                  val end = answer.lastIndexOf('}')
+                  if (start < 0 || end <= start) return listOf(Variant("Tarjima", answer.trim()))
+                  val arr = JSONObject(answer.substring(start, end + 1)).optJSONArray("variants") ?: JSONArray()
+                  val out = mutableListOf<Variant>()
+                  for (i in 0 until arr.length()) {
+                      val o = arr.getJSONObject(i)
+                      val t = o.optString("text").trim()
+                      if (t.isNotEmpty() && out.none { it.text == t }) out += Variant(o.optString("label", "Variant"), t)
+                  }
+                  return out.ifEmpty { listOf(Variant("Tarjima", answer.trim())) }
+              }
+
+              private fun errorMessage(code: Int, raw: String): String = when (code) {
+                  400 -> "So'rov xato: " + apiMsg(raw)
+                  401, 403 -> "API kalit noto'g'ri yoki bu davlatda ishlamaydi"
+                  404 -> "Model topilmadi — sozlamalarda boshqa modelni tanlang"
+                  429 -> "Bepul limit tugadi, biroz kuting"
+                  else -> "Xato $code: " + apiMsg(raw)
+              }
+
+              private fun apiMsg(raw: String) = runCatching {
+                  JSONObject(raw).getJSONObject("error").getString("message")
+              }.getOrNull()?.take(80) ?: raw.take(80)
+
+              companion object {
+                  fun langName(code: String) = when (code) {
+                      "uz" -> "Uzbek (Latin script)"
+                      "ru" -> "Russian"
+                      else -> "English"
+                  }
+              }
+          }
+          EOF_TK
+          mkdir -p "app/src/main/java/uz/tarjimon/klaviatura"
+          cat > 'app/src/main/java/uz/tarjimon/klaviatura/MainActivity.kt' <<'EOF_TK'
+          package uz.tarjimon.klaviatura
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.util.TypedValue
+          import android.view.ViewGroup
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.RadioButton
+          import android.widget.RadioGroup
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.launch
+
+          /** Sozlash ekrani: klaviaturani yoqish, API kalit, model tanlash, sinab ko'rish. */
+          class MainActivity : Activity() {
+
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+              private lateinit var prefs: Prefs
+              private lateinit var status: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = Prefs(this)
+
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(20), dp(28), dp(20), dp(28))
+                  }
+                  col.addView(text("AI Tarjimon klaviatura", 24f, bold = true))
+                  col.addView(text("O'zbek · Rus · Ingliz. Yozasiz — AI vaziyatga mos 3 ta variant taklif qiladi. Bepul.", 14f, Color.parseColor("#9AA0AC")))
+
+                  // 1-qadam
+                  col.addView(section("1. Klaviaturani yoqing"))
+                  col.addView(button("Sozlamalarda yoqish") {
+                      startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                  })
+                  col.addView(button("Klaviaturani tanlash") {
+                      (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
+                  })
+
+                  // 2-qadam
+                  col.addView(section("2. Bepul Gemini kalitini kiriting"))
+                  col.addView(text("aistudio.google.com → «Get API key» → «Create API key». Bepul, karta kerak emas. Kalitsiz ham ishlaydi, lekin faqat 1 ta oddiy tarjima beradi.", 13f, Color.parseColor("#9AA0AC")))
+                  val geminiInput = keyField("AIza...", prefs.geminiKey)
+                  col.addView(geminiInput)
+
+                  col.addView(section("3. Model"))
+                  val group = RadioGroup(this)
+                  val free = radio("Gemini Flash-Lite — bepul, eng tez (tavsiya)")
+                  val freeQ = radio("Gemini Flash — bepul, sifatliroq")
+                  val paid = radio("Claude Haiku — pullik, eng aqlli")
+                  group.addView(free); group.addView(freeQ); group.addView(paid)
+                  when (prefs.model) {
+                      Prefs.MODEL_FREE_QUALITY -> freeQ.isChecked = true
+                      Prefs.MODEL_CLAUDE -> paid.isChecked = true
+                      else -> free.isChecked = true
+                  }
+                  col.addView(group)
+                  val claudeInput = keyField("Claude kaliti (faqat pullik variant uchun)", prefs.claudeKey)
+                  col.addView(claudeInput)
+
+                  status = text("", 14f, Color.parseColor("#6CA6FF"))
+                  col.addView(button("Saqlash va tekshirish") {
+                      prefs.geminiKey = geminiInput.text.toString()
+                      prefs.claudeKey = claudeInput.text.toString()
+                      prefs.model = when {
+                          freeQ.isChecked -> Prefs.MODEL_FREE_QUALITY
+                          paid.isChecked -> Prefs.MODEL_CLAUDE
+                          else -> Prefs.MODEL_FREE_FAST
+                      }
+                      testKey()
+                  })
+                  col.addView(status)
+
+                  col.addView(section("4. Sinab ko'ring"))
+                  col.addView(text("Pastdagi maydonga bosing, klaviaturada «AI» yoqilganini tekshiring va yozing. Tepada «→ RU» tugmasi bilan tilni almashtirasiz.", 13f, Color.parseColor("#9AA0AC")))
+                  col.addView(EditText(this).apply {
+                      hint = "Shu yerda sinab ko'ring…"
+                      minLines = 3
+                      setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+                  })
+
+                  col.addView(section("Qanday ishlaydi"))
+                  col.addView(text(
+                      "• AI yoqiq: yozgan matningiz klaviatura tepasida turadi, 0.5 soniyadan keyin tarjimalar chiqadi.\n" +
+                      "• Variantni bossangiz — chatga yoziladi. «Asl matn» — tarjimasiz yozadi.\n" +
+                      "• ⏎ — eng tabiiy variantni yozadi, keyingi ⏎ — yuboradi.\n" +
+                      "• «Кир / Lat» — kirill va lotin harflari.\n" +
+                      "• Probelni bosib turing — boshqa klaviaturaga o'tish.\n" +
+                      "• Matn allaqachon tanlangan tilda bo'lsa — xatolarini tuzatib, yaxshilab beradi.",
+                      14f
+                  ))
+
+                  val scroll = ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#111317"))
+                      addView(col)
+                  }
+                  setContentView(scroll)
+              }
+
+              private fun testKey() {
+                  status.text = "Tekshirilmoqda…"
+                  scope.launch {
+                      status.text = try {
+                          val v = AiTranslator(prefs).translate("Salom, ishlaringiz yaxshimi?", "ru", "")
+                          v.joinToString("\n") { "• ${it.label}: ${it.text}" }
+                      } catch (e: Exception) {
+                          "✗ " + (e.message ?: "Xato")
+                      }
+                  }
+              }
+
+              override fun onDestroy() { scope.cancel(); super.onDestroy() }
+
+              // ---------- UI yordamchilari ----------
+              private fun text(s: String, size: Float, color: Int = Color.WHITE, bold: Boolean = false) = TextView(this).apply {
+                  text = s
+                  setTextColor(color)
+                  setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+                  if (bold) typeface = Typeface.DEFAULT_BOLD
+                  setPadding(0, dp(4), 0, dp(4))
+              }
+
+              private fun section(s: String) = text(s, 17f, bold = true).apply { setPadding(0, dp(22), 0, dp(6)) }
+
+              private fun keyField(hintText: String, value: String) = EditText(this).apply {
+                  hint = hintText
+                  setText(value)
+                  inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                  setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+              }
+
+              private fun radio(s: String) = RadioButton(this).apply {
+                  text = s; setTextColor(Color.WHITE)
+              }
+
+              private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
+                  text = label
+                  isAllCaps = false
+                  setTextColor(Color.WHITE)
+                  background = GradientDrawable().apply { setColor(Color.parseColor("#1F6FEB")); cornerRadius = dp(10).toFloat() }
+                  setOnClickListener { onClick() }
+                  layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(8) }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+          }
+          EOF_TK
+          mkdir -p "app/src/main/java/uz/tarjimon/klaviatura"
+          cat > 'app/src/main/java/uz/tarjimon/klaviatura/Prefs.kt' <<'EOF_TK'
+          package uz.tarjimon.klaviatura
+
+          import android.content.Context
+
+          /** Ilova sozlamalari: API kalitlar, model, oxirgi tanlangan til. */
+          class Prefs(context: Context) {
+              private val sp = context.getSharedPreferences("tarjimon", Context.MODE_PRIVATE)
+
+              /** Bepul Gemini kaliti (aistudio.google.com). */
+              var geminiKey: String
+                  get() = sp.getString("gemini_key", "") ?: ""
+                  set(v) = sp.edit().putString("gemini_key", v.trim()).apply()
+
+              /** Ixtiyoriy, pullik Claude kaliti. */
+              var claudeKey: String
+                  get() = sp.getString("api_key", "") ?: ""
+                  set(v) = sp.edit().putString("api_key", v.trim()).apply()
+
+              var model: String
+                  get() = sp.getString("model", MODEL_FREE_FAST) ?: MODEL_FREE_FAST
+                  set(v) = sp.edit().putString("model", v).apply()
+
+              val isClaude get() = model.startsWith("claude")
+
+              var targetLang: String
+                  get() = sp.getString("target", "ru") ?: "ru"
+                  set(v) = sp.edit().putString("target", v).apply()
+
+              var translateOn: Boolean
+                  get() = sp.getBoolean("translate_on", true)
+                  set(v) = sp.edit().putBoolean("translate_on", v).apply()
+
+              var cyrillic: Boolean
+                  get() = sp.getBoolean("cyrillic", false)
+                  set(v) = sp.edit().putBoolean("cyrillic", v).apply()
+
+              companion object {
+                  /** Bepul, eng tez — real vaqt uchun standart. */
+                  const val MODEL_FREE_FAST = "gemini-3.5-flash-lite"
+                  /** Bepul, sifatliroq, biroz sekinroq. */
+                  const val MODEL_FREE_QUALITY = "gemini-3.8-flash"
+                  /** Pullik. */
+                  const val MODEL_CLAUDE = "claude-haiku-5-5"
+              }
+          }
+          EOF_TK
+          mkdir -p "app/src/main/java/uz/tarjimon/klaviatura"
+          cat > 'app/src/main/java/uz/tarjimon/klaviatura/TranslatorIME.kt' <<'EOF_TK'
+          package uz.tarjimon.klaviatura
+
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.StateListDrawable
+          import android.inputmethodservice.InputMethodService
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.TextUtils
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.HapticFeedbackConstants
+          import android.view.KeyEvent
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.HorizontalScrollView
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlinx.coroutines.CancellationException
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+
+          /**
+           * AI tarjimon klaviatura.
+           *
+           * AI rejimida yozilgan matn avval klaviaturaning o'zidagi oynada turadi,
+           * yozishni to'xtatganingizdan ~0.7 soniya o'tib AI (bepul Gemini) 3 ta tarjima varianti beradi.
+           * Variantni bossangiz — u chat maydoniga yoziladi.
+           * AI o'chirilsa — oddiy klaviatura kabi to'g'ridan-to'g'ri yozadi.
+           */
+          class TranslatorIME : InputMethodService() {
+
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+              private lateinit var prefs: Prefs
+              private lateinit var translator: AiTranslator
+
+              private val buffer = StringBuilder()
+              private var variants: List<Variant> = emptyList()
+              private var translateJob: Job? = null
+
+              private var symbols = false
+              private var shift = 0 // 0 - o'chiq, 1 - bitta harf, 2 - CAPS
+
+              private lateinit var preview: TextView
+              private lateinit var chips: LinearLayout
+              private lateinit var chipsScroll: HorizontalScrollView
+              private lateinit var modeBtn: TextView
+              private lateinit var targetBtn: TextView
+              private lateinit var keysBox: LinearLayout
+
+              /** Parol maydonida AI hech qachon ishlamaydi — parol serverga ketmasin. */
+              private var passwordField = false
+              private val aiOn get() = prefs.translateOn && !passwordField
+
+              private val repeatHandler = Handler(Looper.getMainLooper())
+
+              // ---------- Ranglar ----------
+              private val cBg = Color.parseColor("#1B1D22")
+              private val cKey = Color.parseColor("#2E3139")
+              private val cSpecial = Color.parseColor("#3B3F4A")
+              private val cPressed = Color.parseColor("#565D6E")
+              private val cAccent = Color.parseColor("#1F6FEB")
+              private val cText = Color.WHITE
+              private val cDim = Color.parseColor("#9AA0AC")
+
+              override fun onCreate() {
+                  super.onCreate()
+                  prefs = Prefs(this)
+                  translator = AiTranslator(prefs)
+              }
+
+              override fun onDestroy() {
+                  scope.cancel()
+                  super.onDestroy()
+              }
+
+              // =====================================================================
+              //  Ko'rinish
+              // =====================================================================
+
+              override fun onCreateInputView(): View {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(cBg)
+                      setPadding(dp(3), dp(4), dp(3), dp(6))
+                  }
+
+                  // 1-qator: AI tugmasi | yozilayotgan matn | maqsad til
+                  val top = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  modeBtn = pill("AI").apply {
+                      setOnClickListener { if (!passwordField) toggleTranslate() }
+                  }
+                  preview = TextView(this).apply {
+                      setTextColor(cText)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                      isSingleLine = true
+                      ellipsize = TextUtils.TruncateAt.START
+                      setPadding(dp(10), 0, dp(10), 0)
+                  }
+                  targetBtn = pill("→ RU").apply {
+                      setOnClickListener { cycleTarget() }
+                  }
+                  top.addView(modeBtn, LinearLayout.LayoutParams(dp(52), dp(34)))
+                  top.addView(preview, LinearLayout.LayoutParams(0, dp(34), 1f))
+                  top.addView(targetBtn, LinearLayout.LayoutParams(dp(64), dp(34)))
+                  root.addView(top)
+
+                  // 2-qator: tarjima variantlari
+                  chips = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  chipsScroll = HorizontalScrollView(this).apply {
+                      isHorizontalScrollBarEnabled = false
+                      addView(chips)
+                  }
+                  root.addView(chipsScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply {
+                      topMargin = dp(4); bottomMargin = dp(4)
+                  })
+
+                  keysBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(keysBox)
+
+                  refreshTopBar()
+                  renderKeys()
+                  renderChips()
+                  return root
+              }
+
+              override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+                  super.onStartInputView(info, restarting)
+                  passwordField = isPassword(info)
+                  if (!restarting) clearBuffer()
+                  symbols = false
+                  shift = 0
+                  refreshTopBar()
+                  renderKeys()
+              }
+
+              override fun onFinishInputView(finishingInput: Boolean) {
+                  translateJob?.cancel()
+                  repeatHandler.removeCallbacksAndMessages(null)
+                  super.onFinishInputView(finishingInput)
+              }
+
+              private fun isPassword(info: EditorInfo?): Boolean {
+                  val t = info?.inputType ?: return false
+                  val v = t and android.text.InputType.TYPE_MASK_VARIATION
+                  return when (t and android.text.InputType.TYPE_MASK_CLASS) {
+                      android.text.InputType.TYPE_CLASS_TEXT -> v == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                          v == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                          v == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                      android.text.InputType.TYPE_CLASS_NUMBER -> v == android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                      else -> false
+                  }
+              }
+
+              private fun refreshTopBar() {
+                  if (!::modeBtn.isInitialized) return
+                  val on = aiOn
+                  modeBtn.background = round(if (on) cAccent else cSpecial, dp(17).toFloat())
+                  modeBtn.setTextColor(if (on) cText else cDim)
+                  targetBtn.text = "→ " + prefs.targetLang.uppercase()
+                  targetBtn.alpha = if (on) 1f else 0.4f
+                  updatePreview()
+                  renderKeys() // probeldagi «AI → RU» yozuvi yangilansin
+              }
+
+              private fun updatePreview() {
+                  if (buffer.isEmpty()) {
+                      preview.text = when {
+                          passwordField -> "🔒 Parol — AI o'chiq"
+                          aiOn -> "Matn yozing…"
+                          else -> "Oddiy rejim"
+                      }
+                      preview.setTextColor(cDim)
+                  } else {
+                      preview.text = buffer.toString()
+                      preview.setTextColor(cText)
+                  }
+              }
+
+              // ---------- Tarjima variantlari ----------
+
+              private sealed class ChipState {
+                  object Hint : ChipState()
+                  object Loading : ChipState()
+                  data class Error(val msg: String) : ChipState()
+                  object Ready : ChipState()
+              }
+
+              private var chipState: ChipState = ChipState.Hint
+
+              private fun renderChips() {
+                  if (!::chips.isInitialized) return
+                  chips.removeAllViews()
+                  when (val s = chipState) {
+                      ChipState.Hint -> chips.addView(infoChip(
+                          if (aiOn) "Yozing — tarjima shu yerda chiqadi"
+                          else "AI o'chiq. Yoqish uchun «AI» tugmasini bosing"
+                      ))
+                      ChipState.Loading -> {
+                          chips.addView(infoChip("⏳ Tarjima qilinmoqda…"))
+                          chips.addView(originalChip())
+                      }
+                      is ChipState.Error -> {
+                          chips.addView(infoChip("⚠ ${s.msg}").apply {
+                              setOnClickListener { scheduleTranslate(0) }
+                          })
+                          chips.addView(originalChip())
+                      }
+                      ChipState.Ready -> {
+                          variants.forEach { chips.addView(variantChip(it)) }
+                          chips.addView(originalChip())
+                      }
+                  }
+                  chipsScroll.scrollTo(0, 0)
+              }
+
+              private fun variantChip(v: Variant): View {
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(12), dp(4), dp(12), dp(4))
+                      background = pressable(cKey, dp(10).toFloat())
+                      gravity = Gravity.CENTER_VERTICAL
+                      setOnClickListener { performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); commitChoice(v.text) }
+                  }
+                  box.addView(TextView(this).apply {
+                      text = v.label
+                      setTextColor(Color.parseColor("#6CA6FF"))
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                  })
+                  box.addView(TextView(this).apply {
+                      text = v.text
+                      setTextColor(cText)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                      maxWidth = dp(260)
+                      isSingleLine = true
+                      ellipsize = TextUtils.TruncateAt.END
+                  })
+                  box.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)).apply { marginEnd = dp(6) }
+                  return box
+              }
+
+              private fun originalChip() = infoChip("Asl matn").apply {
+                  background = pressable(cSpecial, dp(10).toFloat())
+                  setTextColor(cText)
+                  setOnClickListener { commitChoice(buffer.toString()) }
+              }
+
+              private fun infoChip(text: String) = TextView(this).apply {
+                  this.text = text
+                  setTextColor(cDim)
+                  setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                  gravity = Gravity.CENTER_VERTICAL
+                  setPadding(dp(12), 0, dp(12), 0)
+                  background = round(Color.TRANSPARENT, dp(10).toFloat())
+                  layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)).apply { marginEnd = dp(6) }
+              }
+
+              // =====================================================================
+              //  Tarjima mantig'i
+              // =====================================================================
+
+              private fun scheduleTranslate(delayMs: Long = 700) {
+                  translateJob?.cancel()
+                  val text = buffer.toString().trim()
+                  if (text.isEmpty()) {
+                      chipState = ChipState.Hint; variants = emptyList(); renderChips(); return
+                  }
+                  val target = prefs.targetLang
+                  val context = currentInputConnection?.getTextBeforeCursor(200, 0)?.toString().orEmpty()
+                  translateJob = scope.launch {
+                      delay(delayMs)
+                      chipState = ChipState.Loading
+                      renderChips()
+                      try {
+                          val result = translator.translate(text, target, context)
+                          if (buffer.toString().trim() == text) {
+                              variants = result
+                              chipState = ChipState.Ready
+                              renderChips()
+                          }
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: Exception) {
+                          chipState = ChipState.Error(e.message ?: "Internet yo'q")
+                          renderChips()
+                      }
+                  }
+              }
+
+              private fun commitChoice(text: String) {
+                  if (text.isEmpty()) return
+                  currentInputConnection?.commitText(text, 1)
+                  clearBuffer()
+              }
+
+              private fun clearBuffer() {
+                  translateJob?.cancel()
+                  buffer.setLength(0)
+                  variants = emptyList()
+                  chipState = ChipState.Hint
+                  if (::preview.isInitialized) { updatePreview(); renderChips() }
+              }
+
+              private fun toggleTranslate() {
+                  if (aiOn && buffer.isNotEmpty()) currentInputConnection?.commitText(buffer.toString(), 1)
+                  prefs.translateOn = !prefs.translateOn
+                  clearBuffer()
+                  refreshTopBar()
+              }
+
+              private fun cycleTarget() {
+                  prefs.targetLang = when (prefs.targetLang) { "ru" -> "en"; "en" -> "uz"; else -> "ru" }
+                  refreshTopBar()
+                  if (buffer.isNotEmpty()) scheduleTranslate(0)
+              }
+
+              // =====================================================================
+              //  Tugmalar
+              // =====================================================================
+
+              private data class Key(val label: String, val weight: Float = 1f, val code: String? = null)
+
+              private fun letters(s: String) = s.map { Key(it.toString()) }
+
+              private fun currentLayout(): List<List<Key>> {
+                  val bottomLetters = listOf(
+                      Key("?123", 1.4f, "SYM"),
+                      Key(if (prefs.cyrillic) "Lat" else "Кир", 1.1f, "SCRIPT"),
+                      Key(","),
+                      Key("", 4f, "SPACE"),
+                      Key(if (prefs.cyrillic) "ъ" else "ʻ"),
+                      Key("."),
+                      Key("⏎", 1.5f, "ENTER"),
+                  )
+                  if (symbols) return listOf(
+                      letters("1234567890"),
+                      letters("@#$%&-+()/"),
+                      listOf(Key("=")) + letters("*\"':;!?") + Key("⌫", 1.5f, "DEL"),
+                      listOf(Key("ABC", 1.4f, "ABC"), Key(","), Key("", 5f, "SPACE"), Key("."), Key("⏎", 1.5f, "ENTER")),
+                  )
+                  return if (prefs.cyrillic) listOf(
+                      letters("йцукенгшщзх"),
+                      letters("фывапролджэ"),
+                      listOf(Key("⇧", 1.3f, "SHIFT")) + letters("ячсмитьбю") + Key("⌫", 1.3f, "DEL"),
+                      letters("ўқғҳё"),
+                      bottomLetters,
+                  ) else listOf(
+                      letters("qwertyuiop"),
+                      letters("asdfghjkl"),
+                      listOf(Key("⇧", 1.5f, "SHIFT")) + letters("zxcvbnm") + Key("⌫", 1.5f, "DEL"),
+                      bottomLetters,
+                  )
+              }
+
+              private fun renderKeys() {
+                  if (!::keysBox.isInitialized) return
+                  keysBox.removeAllViews()
+                  for (row in currentLayout()) {
+                      val line = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_HORIZONTAL
+                      }
+                      // Qisqa qatorlar markazda turishi uchun umumiy og'irlik 10 dan kam bo'lmasin
+                      val total = row.sumOf { it.weight.toDouble() }.toFloat()
+                      line.weightSum = maxOf(total, 10f)
+                      row.forEach { line.addView(keyView(it), LinearLayout.LayoutParams(0, dp(48), it.weight).apply {
+                          setMargins(dp(2), dp(3), dp(2), dp(3))
+                      }) }
+                      keysBox.addView(line, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  }
+              }
+
+              private fun keyView(k: Key): View {
+                  val special = k.code != null && k.code != "SPACE"
+                  val tv = TextView(this).apply {
+                      gravity = Gravity.CENTER
+                      setTextColor(cText)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, if (special) 15f else 20f)
+                      text = when {
+                          k.code == null && shift > 0 -> k.label.uppercase()
+                          k.code == "SPACE" -> when {
+                              !aiOn -> "probel"
+                              else -> "AI → " + prefs.targetLang.uppercase()
+                          }
+                          k.code == "SHIFT" && shift == 2 -> "⇪"
+                          else -> k.label
+                      }
+                      if (k.code == "SPACE") { setTextColor(cDim); setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f) }
+                      val base = when {
+                          k.code == "ENTER" -> cAccent
+                          k.code == "SHIFT" && shift > 0 -> cAccent
+                          special -> cSpecial
+                          else -> cKey
+                      }
+                      background = pressable(base, dp(7).toFloat())
+                      typeface = Typeface.DEFAULT
+                  }
+
+                  when (k.code) {
+                      "DEL" -> tv.setOnTouchListener(repeatingTouch { onDelete() })
+                      "SPACE" -> {
+                          tv.setOnClickListener { tap(it); onChar(" ") }
+                          tv.setOnLongClickListener {
+                              (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
+                              true
+                          }
+                      }
+                      else -> tv.setOnClickListener { tap(it); onKey(k) }
+                  }
+                  return tv
+              }
+
+              private fun tap(v: View) = v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+
+              private fun onKey(k: Key) {
+                  when (k.code) {
+                      null -> onChar(if (shift > 0) k.label.uppercase() else k.label)
+                      "SHIFT" -> { shift = (shift + 1) % 3; renderKeys() }
+                      "SYM" -> { symbols = true; renderKeys() }
+                      "ABC" -> { symbols = false; renderKeys() }
+                      "SCRIPT" -> { prefs.cyrillic = !prefs.cyrillic; shift = 0; renderKeys() }
+                      "ENTER" -> onEnter()
+                  }
+              }
+
+              private fun onChar(s: String) {
+                  if (aiOn) {
+                      buffer.append(s)
+                      updatePreview()
+                      scheduleTranslate()
+                  } else {
+                      currentInputConnection?.commitText(s, 1)
+                  }
+                  if (shift == 1) { shift = 0; renderKeys() }
+              }
+
+              private fun onDelete() {
+                  if (aiOn && buffer.isNotEmpty()) {
+                      val cp = Character.codePointBefore(buffer, buffer.length)
+                      buffer.setLength(buffer.length - Character.charCount(cp))
+                      updatePreview()
+                      scheduleTranslate()
+                  } else {
+                      sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+                  }
+              }
+
+              /** Enter: AI rejimida — birinchi (eng tabiiy) variantni yozadi; bo'sh bo'lsa — yuborish. */
+              private fun onEnter() {
+                  if (aiOn && buffer.isNotEmpty()) {
+                      commitChoice(variants.firstOrNull()?.text ?: buffer.toString())
+                      return
+                  }
+                  val info = currentInputEditorInfo
+                  val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
+                  val noEnterAction = info != null && (info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+                  if (!noEnterAction && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                      currentInputConnection?.performEditorAction(action)
+                  } else {
+                      sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+                  }
+              }
+
+              /** Bosib turilsa takrorlanadigan tugma (⌫ uchun). */
+              private fun repeatingTouch(action: () -> Unit): View.OnTouchListener {
+                  val runnable = object : Runnable {
+                      override fun run() { action(); repeatHandler.postDelayed(this, 60) }
+                  }
+                  return View.OnTouchListener { v, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              v.isPressed = true; tap(v); action()
+                              repeatHandler.postDelayed(runnable, 400)
+                          }
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                              v.isPressed = false
+                              repeatHandler.removeCallbacks(runnable)
+                              if (e.action == MotionEvent.ACTION_UP) v.performClick()
+                          }
+                      }
+                      true
+                  }
+              }
+
+              // =====================================================================
+              //  Yordamchilar
+              // =====================================================================
+
+              private fun pill(text: String) = TextView(this).apply {
+                  this.text = text
+                  gravity = Gravity.CENTER
+                  setTextColor(cText)
+                  setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                  typeface = Typeface.DEFAULT_BOLD
+                  background = pressable(cSpecial, dp(17).toFloat())
+              }
+
+              private fun round(color: Int, radius: Float) = GradientDrawable().apply {
+                  setColor(color); cornerRadius = radius
+              }
+
+              private fun pressable(color: Int, radius: Float) = StateListDrawable().apply {
+                  addState(intArrayOf(android.R.attr.state_pressed), round(cPressed, radius))
+                  addState(intArrayOf(), round(color, radius))
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+          }
+          EOF_TK
+          mkdir -p "app/src/main/res/drawable"
+          cat > 'app/src/main/res/drawable/ic_launcher.xml' <<'EOF_TK'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#1F6FEB" android:pathData="M0,0h108v108h-108z" />
+              <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+                  android:pathData="M24,36h60v40h-60z M30,42v6h6v-6z M40,42v6h6v-6z M50,42v6h6v-6z M60,42v6h6v-6z M70,42v6h8v-6z M30,52v6h6v-6z M40,52v6h6v-6z M50,52v6h6v-6z M60,52v6h6v-6z M70,52v6h8v-6z M36,62v6h36v-6z" />
+          </vector>
+          EOF_TK
+          mkdir -p "app/src/main/res/values"
+          cat > 'app/src/main/res/values/strings.xml' <<'EOF_TK'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">AI Tarjimon</string>
+              <string name="ime_name">AI Tarjimon klaviatura</string>
+          </resources>
+          EOF_TK
+          mkdir -p "app/src/main/res/xml"
+          cat > 'app/src/main/res/xml/method.xml' <<'EOF_TK'
+          <?xml version="1.0" encoding="utf-8"?>
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+              android:settingsActivity="uz.tarjimon.klaviatura.MainActivity">
+              <subtype
+                  android:label="@string/ime_name"
+                  android:imeSubtypeLocale="uz"
+                  android:imeSubtypeMode="keyboard" />
+          </input-method>
+          EOF_TK
+          cat > 'build.gradle.kts' <<'EOF_TK'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF_TK
+          cat > 'gradle.properties' <<'EOF_TK'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF_TK
+          cat > 'settings.gradle.kts' <<'EOF_TK'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "TarjimonKlaviatura"
+          include(":app")
+          EOF_TK
+      - name: APK yigish
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TarjimonKlaviatura-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
